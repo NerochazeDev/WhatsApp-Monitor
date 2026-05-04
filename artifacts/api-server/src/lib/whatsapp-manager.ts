@@ -32,6 +32,16 @@ export interface ChatInfo {
   profilePicture: string | null;
 }
 
+export interface StatusInfo {
+  id: string;
+  participantJid: string;
+  participantName: string | null;
+  type: "text" | "image" | "video" | "audio" | "other";
+  body: string;
+  timestamp: number;
+  messageId: string;
+}
+
 export interface MessageInfo {
   id: string;
   body: string;
@@ -184,21 +194,37 @@ export async function startSession(sessionId: string): Promise<void> {
     for (const msg of msgs) {
       const chatId = msg.key.remoteJid;
       if (!chatId) continue;
+
       const existing = session.messages.get(chatId) ?? [];
       existing.push(msg);
       session.messages.set(chatId, existing);
 
+      // status@broadcast — tracked in messages only, not as a regular chat
+      if (chatId === "status@broadcast") continue;
+
       let chat = session.chats.get(chatId);
       if (!chat) {
         const isGroup = chatId.endsWith("@g.us");
+        // Only use pushName for the contact name on INCOMING messages.
+        // For outgoing messages pushName is our own name — not useful as the chat title.
+        const name =
+          !msg.key.fromMe && msg.pushName
+            ? msg.pushName
+            : isGroup
+            ? "Group"
+            : chatId.split("@")[0];
         chat = {
           id: chatId,
-          name: msg.pushName ?? (isGroup ? "Group" : chatId.split("@")[0]),
+          name,
           unreadCount: msg.key.fromMe ? 0 : 1,
           lastMessage: msg,
         };
         session.chats.set(chatId, chat);
       } else {
+        // Update name from incoming messages if we don't have one yet
+        if (!msg.key.fromMe && msg.pushName && !chat.name) {
+          chat.name = msg.pushName;
+        }
         chat.lastMessage = msg;
         if (!msg.key.fromMe) {
           chat.unreadCount = (chat.unreadCount ?? 0) + 1;
@@ -249,6 +275,9 @@ export async function getChats(sessionId: string): Promise<ChatInfo[]> {
   const chatInfos: ChatInfo[] = [];
 
   for (const [chatId, chat] of session.chats) {
+    // Exclude WhatsApp internal/broadcast chats from the regular list
+    if (chatId === "status@broadcast" || chatId.endsWith("@broadcast")) continue;
+
     const isGroup = chatId.endsWith("@g.us");
     const name = chat.name ?? (isGroup ? "Group" : chatId.split("@")[0]);
     const phone = isGroup ? null : chatId.split("@")[0];
@@ -368,6 +397,61 @@ function getMessageType(msg: proto.IWebMessageInfo): MessageInfo["type"] {
   if (message.documentMessage) return "document";
   if (message.stickerMessage) return "sticker";
   return "other";
+}
+
+export async function getStatuses(
+  sessionId: string,
+  fromMe?: boolean
+): Promise<StatusInfo[]> {
+  const session = activeSessions.get(sessionId);
+  if (!session) return [];
+
+  const statusMsgs = session.messages.get("status@broadcast") ?? [];
+
+  const filtered = fromMe !== undefined
+    ? statusMsgs.filter((m) => (m.key.fromMe ?? false) === fromMe)
+    : statusMsgs.filter((m) => !m.key.fromMe);
+
+  // Group by participant — keep all statuses per participant
+  const byParticipant = new Map<string, proto.IWebMessageInfo[]>();
+  for (const msg of filtered) {
+    const participant = msg.key.participant || msg.key.remoteJid || "";
+    if (!participant) continue;
+    const arr = byParticipant.get(participant) ?? [];
+    arr.push(msg);
+    byParticipant.set(participant, arr);
+  }
+
+  const result: StatusInfo[] = [];
+  for (const [participant, msgs] of byParticipant) {
+    // Sort each participant's statuses oldest-first
+    msgs.sort((a, b) => Number(a.messageTimestamp) - Number(b.messageTimestamp));
+    for (const msg of msgs) {
+      result.push({
+        id: msg.key.id || "",
+        messageId: msg.key.id || "",
+        participantJid: participant,
+        participantName: msg.pushName || null,
+        type: getMessageType(msg),
+        body: extractMessageText(msg),
+        timestamp: Number(msg.messageTimestamp) || 0,
+      });
+    }
+  }
+
+  // Sort by latest status per participant (newest participant group first)
+  const latestByParticipant = new Map<string, number>();
+  for (const s of result) {
+    const cur = latestByParticipant.get(s.participantJid) ?? 0;
+    if (s.timestamp > cur) latestByParticipant.set(s.participantJid, s.timestamp);
+  }
+  result.sort(
+    (a, b) =>
+      (latestByParticipant.get(b.participantJid) ?? 0) -
+      (latestByParticipant.get(a.participantJid) ?? 0)
+  );
+
+  return result;
 }
 
 export async function downloadMedia(

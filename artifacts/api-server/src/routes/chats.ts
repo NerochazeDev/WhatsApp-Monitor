@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { ListChatsParams, ListMessagesParams, ListMessagesQueryParams, SendMessageBody, SendMessageParams } from "@workspace/api-zod";
-import { getChats, getMessages, sendMessage, downloadMedia } from "../lib/whatsapp-manager";
+import { getChats, getMessages, sendMessage, downloadMedia, getStatuses } from "../lib/whatsapp-manager";
 
 const router = Router();
 
@@ -51,6 +51,15 @@ router.post("/sessions/:sessionId/chats/:chatId/messages", async (req, res) => {
     return;
   }
   res.status(201).json(sent);
+});
+
+router.get("/sessions/:sessionId/statuses", async (req, res) => {
+  const { sessionId } = req.params;
+  const fromMeParam = req.query.fromMe;
+  const fromMe =
+    fromMeParam === "true" ? true : fromMeParam === "false" ? false : undefined;
+  const statuses = await getStatuses(sessionId, fromMe);
+  res.json(statuses);
 });
 
 router.get("/sessions/:sessionId/chats/:chatId/messages/:messageId/media", async (req, res) => {

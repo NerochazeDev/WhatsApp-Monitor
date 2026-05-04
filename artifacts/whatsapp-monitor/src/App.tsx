@@ -6,6 +6,7 @@ import NotFound from "@/pages/not-found";
 import AccountsPage from "@/pages/AccountsPage";
 import ChatsPage from "@/pages/ChatsPage";
 import ConversationPage from "@/pages/ConversationPage";
+import StatusPage from "@/pages/StatusPage";
 
 const queryClient = new QueryClient();
 
@@ -15,6 +16,7 @@ function Router() {
       <Switch>
         <Route path="/" component={AccountsPage} />
         <Route path="/sessions/:sessionId" component={ChatsPage} />
+        <Route path="/sessions/:sessionId/status" component={StatusPage} />
         <Route path="/sessions/:sessionId/chats/:chatId" component={ConversationPage} />
         <Route component={NotFound} />
       </Switch>
