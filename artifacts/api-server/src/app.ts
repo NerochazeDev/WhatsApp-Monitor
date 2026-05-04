@@ -3,6 +3,7 @@ import cors from "cors";
 import pinoHttp from "pino-http";
 import router from "./routes";
 import { logger } from "./lib/logger";
+import { restoreAllSessions } from "./lib/whatsapp-manager";
 
 const app: Express = express();
 
@@ -30,5 +31,9 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
 app.use("/api", router);
+
+restoreAllSessions().catch((err) => {
+  logger.error({ err }, "Failed to restore WhatsApp sessions on startup");
+});
 
 export default app;
