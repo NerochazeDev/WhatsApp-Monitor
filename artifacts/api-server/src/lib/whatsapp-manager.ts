@@ -4,6 +4,7 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
   WASocket,
   proto,
+  downloadMediaMessage,
 } from "@whiskeysockets/baileys";
 import { Boom } from "@hapi/boom";
 import { logger } from "./logger";
@@ -367,6 +368,37 @@ function getMessageType(msg: proto.IWebMessageInfo): MessageInfo["type"] {
   if (message.documentMessage) return "document";
   if (message.stickerMessage) return "sticker";
   return "other";
+}
+
+export async function downloadMedia(
+  sessionId: string,
+  chatId: string,
+  messageId: string
+): Promise<{ buffer: Buffer; mimeType: string } | null> {
+  const session = activeSessions.get(sessionId);
+  if (!session) return null;
+
+  const msgs = session.messages.get(chatId) ?? [];
+  const msg = msgs.find((m) => m.key.id === messageId);
+  if (!msg || !msg.message) return null;
+
+  const message = msg.message;
+  let mimeType = "application/octet-stream";
+
+  if (message.imageMessage) mimeType = message.imageMessage.mimetype ?? "image/jpeg";
+  else if (message.videoMessage) mimeType = message.videoMessage.mimetype ?? "video/mp4";
+  else if (message.audioMessage) mimeType = message.audioMessage.mimetype ?? "audio/ogg";
+  else if (message.documentMessage) mimeType = message.documentMessage.mimetype ?? "application/octet-stream";
+  else if (message.stickerMessage) mimeType = message.stickerMessage.mimetype ?? "image/webp";
+  else return null;
+
+  try {
+    const stream = await downloadMediaMessage(msg, "buffer", {});
+    return { buffer: stream as Buffer, mimeType };
+  } catch (err) {
+    logger.error({ err, sessionId, chatId, messageId }, "Failed to download media");
+    return null;
+  }
 }
 
 export async function restoreAllSessions(): Promise<void> {

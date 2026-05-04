@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { ListChatsParams, ListMessagesParams, ListMessagesQueryParams, SendMessageBody, SendMessageParams } from "@workspace/api-zod";
-import { getChats, getMessages, sendMessage } from "../lib/whatsapp-manager";
+import { getChats, getMessages, sendMessage, downloadMedia } from "../lib/whatsapp-manager";
 
 const router = Router();
 
@@ -51,6 +51,24 @@ router.post("/sessions/:sessionId/chats/:chatId/messages", async (req, res) => {
     return;
   }
   res.status(201).json(sent);
+});
+
+router.get("/sessions/:sessionId/chats/:chatId/messages/:messageId/media", async (req, res) => {
+  const { sessionId, chatId, messageId } = req.params;
+  if (!sessionId || !chatId || !messageId) {
+    res.status(400).json({ error: "Invalid params" });
+    return;
+  }
+
+  const result = await downloadMedia(sessionId, chatId, messageId);
+  if (!result) {
+    res.status(404).json({ error: "Media not found" });
+    return;
+  }
+
+  res.set("Content-Type", result.mimeType);
+  res.set("Cache-Control", "public, max-age=86400");
+  res.send(result.buffer);
 });
 
 export default router;
