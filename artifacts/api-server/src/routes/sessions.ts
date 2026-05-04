@@ -8,6 +8,7 @@ import {
   startSession,
   stopSession,
   getSessionStatus,
+  requestPairingCode,
 } from "../lib/whatsapp-manager";
 
 const router = Router();
@@ -94,6 +95,30 @@ router.get("/sessions/:sessionId/qr", async (req, res) => {
   const { sessionId } = parsed.data;
   const live = getSessionStatus(sessionId);
   res.json({ qrCode: live.qrCode, status: live.status });
+});
+
+router.post("/sessions/:sessionId/pairing-code", async (req, res) => {
+  const { sessionId } = req.params;
+  const { phoneNumber } = req.body;
+
+  if (!phoneNumber || typeof phoneNumber !== "string") {
+    res.status(400).json({ error: "phoneNumber is required" });
+    return;
+  }
+
+  // Strip everything except digits
+  const cleaned = phoneNumber.replace(/\D/g, "");
+  if (cleaned.length < 7 || cleaned.length > 15) {
+    res.status(400).json({ error: "Invalid phone number" });
+    return;
+  }
+
+  const code = await requestPairingCode(sessionId, cleaned);
+  if (!code) {
+    res.status(503).json({ error: "Failed to generate pairing code. Make sure the session is active." });
+    return;
+  }
+  res.json({ code });
 });
 
 export default router;

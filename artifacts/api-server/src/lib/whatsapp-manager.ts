@@ -62,6 +62,7 @@ interface ChatEntry {
 interface ActiveSession {
   socket: WASocket;
   qrCode: string | null;
+  pairingCode: string | null;
   status: "pending" | "connected" | "disconnected";
   phone: string | null;
   chats: Map<string, ChatEntry>;
@@ -101,6 +102,7 @@ export async function startSession(sessionId: string): Promise<void> {
   const session: ActiveSession = {
     socket,
     qrCode: null,
+    pairingCode: null,
     status: "pending",
     phone: null,
     chats: new Map(),
@@ -293,13 +295,40 @@ export async function stopSession(sessionId: string): Promise<void> {
 export function getSessionStatus(sessionId: string): {
   status: "pending" | "connected" | "disconnected";
   qrCode: string | null;
+  pairingCode: string | null;
   phone: string | null;
 } {
   const session = activeSessions.get(sessionId);
   if (!session) {
-    return { status: "disconnected", qrCode: null, phone: null };
+    return { status: "disconnected", qrCode: null, pairingCode: null, phone: null };
   }
-  return { status: session.status, qrCode: session.qrCode, phone: session.phone };
+  return {
+    status: session.status,
+    qrCode: session.qrCode,
+    pairingCode: session.pairingCode,
+    phone: session.phone,
+  };
+}
+
+export async function requestPairingCode(
+  sessionId: string,
+  phoneNumber: string
+): Promise<string | null> {
+  const session = activeSessions.get(sessionId);
+  if (!session) return null;
+
+  try {
+    // requestPairingCode expects the number without + or country code prefix issues
+    const code = await session.socket.requestPairingCode(phoneNumber);
+    // Format as XXXX-XXXX for readability
+    const formatted =
+      code.length === 8 ? `${code.slice(0, 4)}-${code.slice(4)}` : code;
+    session.pairingCode = formatted;
+    return formatted;
+  } catch (err) {
+    logger.error({ err, sessionId }, "Failed to request pairing code");
+    return null;
+  }
 }
 
 /**
