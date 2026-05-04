@@ -5,6 +5,7 @@ import makeWASocket, {
   WASocket,
   proto,
   downloadMediaMessage,
+  Contact,
 } from "@whiskeysockets/baileys";
 import { Boom } from "@hapi/boom";
 import { logger } from "./logger";
@@ -65,6 +66,10 @@ interface ActiveSession {
   phone: string | null;
   chats: Map<string, ChatEntry>;
   messages: Map<string, proto.IWebMessageInfo[]>;
+  // contacts keyed by their JID (e.g. "1234@s.whatsapp.net")
+  contacts: Map<string, Contact>;
+  // LID value → phone JID  (e.g. "88253541658830" → "1234@s.whatsapp.net")
+  lidToJid: Map<string, string>;
 }
 
 const activeSessions = new Map<string, ActiveSession>();
@@ -100,6 +105,8 @@ export async function startSession(sessionId: string): Promise<void> {
     phone: null,
     chats: new Map(),
     messages: new Map(),
+    contacts: new Map(),
+    lidToJid: new Map(),
   };
 
   activeSessions.set(sessionId, session);
@@ -149,6 +156,33 @@ export async function startSession(sessionId: string): Promise<void> {
         .update(sessionsTable)
         .set({ status: "connected", phone, qrCode: null, updatedAt: new Date() })
         .where(eq(sessionsTable.id, sessionId));
+    }
+  });
+
+  // ── Contact events ───────────────────────────────────────────────────────
+  function upsertContact(c: Contact) {
+    session.contacts.set(c.id, c);
+    // Build LID → phone JID reverse index
+    if (c.lid) {
+      // c.lid is like "88253541658830:0@lid" or just the number
+      const lidVal = c.lid.toString().split(":")[0].split("@")[0];
+      session.lidToJid.set(lidVal, c.id);
+    }
+  }
+
+  socket.ev.on("contacts.set", ({ contacts }) => {
+    for (const c of contacts) upsertContact(c);
+  });
+
+  socket.ev.on("contacts.upsert", (contacts) => {
+    for (const c of contacts) upsertContact(c);
+  });
+
+  socket.ev.on("contacts.update", (updates) => {
+    for (const update of updates) {
+      const existing = session.contacts.get(update.id) ?? ({ id: update.id } as Contact);
+      const merged: Contact = { ...existing, ...update } as Contact;
+      upsertContact(merged);
     }
   });
 
@@ -268,6 +302,58 @@ export function getSessionStatus(sessionId: string): {
   return { status: session.status, qrCode: session.qrCode, phone: session.phone };
 }
 
+/**
+ * Resolve the best display name + phone number for a given JID,
+ * consulting the contacts map (which holds your saved contact names).
+ *
+ * Priority for name:  saved contact name  >  chat.name  >  pushName  >  phone number
+ * LID JIDs (@lid) are first resolved back to their phone JID via lidToJid.
+ */
+function resolveContactInfo(
+  chatId: string,
+  chatName: string | undefined,
+  session: ActiveSession
+): { name: string; phone: string | null } {
+  const isGroup = chatId.endsWith("@g.us");
+  const isLid = chatId.endsWith("@lid");
+
+  if (isGroup) {
+    return { name: chatName ?? "Group", phone: null };
+  }
+
+  // For LID-based JIDs, look up the real phone JID first
+  let resolvedJid: string | null = null;
+  if (isLid) {
+    const lidVal = chatId.split(":")[0].split("@")[0];
+    resolvedJid = session.lidToJid.get(lidVal) ?? null;
+  } else {
+    resolvedJid = chatId;
+  }
+
+  // Look up the contact record (preferring the phone JID, fallback to LID itself)
+  const contact =
+    (resolvedJid ? session.contacts.get(resolvedJid) : null) ??
+    session.contacts.get(chatId) ??
+    null;
+
+  // Best display name: your saved name > chat name from WA > their push name > phone
+  const phone = resolvedJid
+    ? resolvedJid.split(":")[0].split("@")[0]
+    : isLid
+    ? null  // Can't derive phone from LID without the mapping
+    : chatId.split("@")[0];
+
+  const name =
+    contact?.name ||
+    contact?.verifiedName ||
+    chatName ||
+    contact?.notify ||
+    phone ||
+    chatId.split("@")[0];
+
+  return { name, phone };
+}
+
 export async function getChats(sessionId: string): Promise<ChatInfo[]> {
   const session = activeSessions.get(sessionId);
   if (!session) return [];
@@ -278,9 +364,7 @@ export async function getChats(sessionId: string): Promise<ChatInfo[]> {
     // Exclude WhatsApp internal/broadcast chats from the regular list
     if (chatId === "status@broadcast" || chatId.endsWith("@broadcast")) continue;
 
-    const isGroup = chatId.endsWith("@g.us");
-    const name = chat.name ?? (isGroup ? "Group" : chatId.split("@")[0]);
-    const phone = isGroup ? null : chatId.split("@")[0];
+    const { name, phone } = resolveContactInfo(chatId, chat.name, session);
 
     let lastMessage: string | null = null;
     let lastMessageTime: string | null = null;
@@ -308,7 +392,7 @@ export async function getChats(sessionId: string): Promise<ChatInfo[]> {
       lastMessage,
       lastMessageTime,
       unreadCount: chat.unreadCount ?? 0,
-      isGroup,
+      isGroup: chatId.endsWith("@g.us"),
       profilePicture: null,
     });
   }
