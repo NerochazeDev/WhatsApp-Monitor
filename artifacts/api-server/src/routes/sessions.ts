@@ -9,6 +9,7 @@ import {
   stopSession,
   getSessionStatus,
   requestPairingCode,
+  reconnectSession,
 } from "../lib/whatsapp-manager";
 
 const router = Router();
@@ -95,6 +96,18 @@ router.get("/sessions/:sessionId/qr", async (req, res) => {
   const { sessionId } = parsed.data;
   const live = getSessionStatus(sessionId);
   res.json({ qrCode: live.qrCode, status: live.status });
+});
+
+router.post("/sessions/:sessionId/reconnect", async (req, res) => {
+  const { sessionId } = req.params;
+  const [session] = await db.select().from(sessionsTable).where(eq(sessionsTable.id, sessionId));
+  if (!session) {
+    res.status(404).json({ error: "Session not found" });
+    return;
+  }
+  await reconnectSession(sessionId);
+  const live = getSessionStatus(sessionId);
+  res.json({ id: sessionId, status: live.status });
 });
 
 router.post("/sessions/:sessionId/pairing-code", async (req, res) => {

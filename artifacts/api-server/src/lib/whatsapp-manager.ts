@@ -19,6 +19,17 @@ import QRCode from "qrcode";
 const SESSIONS_DIR = path.join(process.cwd(), "whatsapp-sessions");
 if (!fs.existsSync(SESSIONS_DIR)) fs.mkdirSync(SESSIONS_DIR, { recursive: true });
 
+// Status codes that should NEVER trigger a reconnect
+const PERMANENT_DISCONNECT_CODES = new Set([
+  DisconnectReason.loggedOut,  // 401 – user removed this device from phone
+  DisconnectReason.forbidden,  // 403 – account banned or revoked by WhatsApp
+]);
+
+// Status codes that should clear auth files and restart fresh
+const CLEAR_AUTH_CODES = new Set([
+  DisconnectReason.badSession, // 500 – corrupt credentials, need re-link
+]);
+
 export interface ChatInfo {
   id: string;
   name: string;
@@ -66,11 +77,17 @@ interface ActiveSession {
   messages: Map<string, proto.IWebMessageInfo[]>;
   contacts: Map<string, Contact>;
   lidToJid: Map<string, string>;
+  // Watchdog timer — detects silent WebSocket deaths
+  watchdogTimer: ReturnType<typeof setInterval> | null;
+  // Track last heartbeat so watchdog knows if connection is actually alive
+  lastHeartbeat: number;
 }
 
 const activeSessions = new Map<string, ActiveSession>();
 // Exponential backoff tracker: sessionId → attempt count
 const reconnectAttempts = new Map<string, number>();
+// Track sessions that have been permanently stopped (no reconnect ever)
+const stoppedSessions = new Set<string>();
 
 function getSessionDir(sessionId: string): string {
   return path.join(SESSIONS_DIR, sessionId);
@@ -241,22 +258,59 @@ async function saveChatsBatch(
 
 // ── Reconnect with exponential backoff ────────────────────────────────────────
 
-function scheduleReconnect(sessionId: string): void {
+function scheduleReconnect(sessionId: string, immediateMs?: number): void {
+  if (stoppedSessions.has(sessionId)) return;
+
   const attempts = reconnectAttempts.get(sessionId) ?? 0;
   // Backoff: 2s, 4s, 8s, 16s, 32s … capped at 60s
-  const delay = Math.min(2000 * Math.pow(2, attempts), 60_000);
+  const delay = immediateMs ?? Math.min(2000 * Math.pow(2, attempts), 60_000);
   reconnectAttempts.set(sessionId, attempts + 1);
   logger.info({ sessionId, attempt: attempts + 1, delayMs: delay }, "Scheduling reconnect");
   setTimeout(() => {
+    if (stoppedSessions.has(sessionId)) return;
     startSession(sessionId).catch((err) =>
       logger.error({ err, sessionId }, "Reconnect attempt failed")
     );
   }, delay);
 }
 
+// ── Watchdog: detects silent WebSocket deaths ─────────────────────────────────
+
+function startWatchdog(sessionId: string, session: ActiveSession): ReturnType<typeof setInterval> {
+  return setInterval(() => {
+    if (stoppedSessions.has(sessionId)) {
+      clearInterval(session.watchdogTimer!);
+      return;
+    }
+    if (session.status !== "connected") return;
+
+    const ws = (session.socket as unknown as { ws?: { readyState: number } }).ws;
+    const wsState = ws?.readyState;
+
+    // WebSocket.OPEN = 1; anything else while "connected" is a silent death
+    if (wsState !== undefined && wsState !== 1) {
+      logger.warn({ sessionId, wsState }, "Watchdog: WebSocket not OPEN — forcing reconnect");
+      clearInterval(session.watchdogTimer!);
+      session.watchdogTimer = null;
+      session.status = "disconnected";
+      activeSessions.delete(sessionId);
+
+      db.update(sessionsTable)
+        .set({ status: "disconnected", updatedAt: new Date() })
+        .where(eq(sessionsTable.id, sessionId))
+        .catch(() => {});
+
+      scheduleReconnect(sessionId, 2_000);
+    }
+  }, 30_000); // Check every 30 seconds
+}
+
 // ── Session lifecycle ─────────────────────────────────────────────────────────
 
 export async function startSession(sessionId: string): Promise<void> {
+  // Don't start if explicitly stopped
+  if (stoppedSessions.has(sessionId)) return;
+
   const sessionDir = getSessionDir(sessionId);
   if (!fs.existsSync(sessionDir)) fs.mkdirSync(sessionDir, { recursive: true });
 
@@ -270,9 +324,16 @@ export async function startSession(sessionId: string): Promise<void> {
     auth: state,
     logger: baileysLogger,
     printQRInTerminal: false,
-    // Enable full history so WhatsApp sends all past messages when linking
+    // Full history: WhatsApp sends ALL past messages when linking a new device
     syncFullHistory: true,
     markOnlineOnConnect: false,
+    // Send WebSocket ping every 25s so NAT/firewalls don't kill the connection
+    keepAliveIntervalMs: 25_000,
+    // Retry failed message sends up to 5 times with 2s between each
+    retryRequestDelayMs: 2_000,
+    maxMsgRetryCount: 5,
+    // Connect timeout
+    connectTimeoutMs: 60_000,
   });
 
   const session: ActiveSession = {
@@ -285,6 +346,8 @@ export async function startSession(sessionId: string): Promise<void> {
     messages: new Map(),
     contacts: new Map(),
     lidToJid: new Map(),
+    watchdogTimer: null,
+    lastHeartbeat: Date.now(),
   };
 
   activeSessions.set(sessionId, session);
@@ -314,17 +377,30 @@ export async function startSession(sessionId: string): Promise<void> {
       reconnectAttempts.delete(sessionId);
       session.status = "connected";
       session.qrCode = null;
+      session.lastHeartbeat = Date.now();
       const phone = socket.user?.id?.split(":")[0] || null;
       session.phone = phone;
       logger.info({ sessionId, phone }, "WhatsApp session connected");
+
       await db
         .update(sessionsTable)
         .set({ status: "connected", phone, qrCode: null, updatedAt: new Date() })
         .where(eq(sessionsTable.id, sessionId));
+
+      // Start watchdog to detect silent disconnections
+      if (session.watchdogTimer) clearInterval(session.watchdogTimer);
+      session.watchdogTimer = startWatchdog(sessionId, session);
     }
 
     if (connection === "close") {
-      const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
+      // Stop watchdog immediately
+      if (session.watchdogTimer) {
+        clearInterval(session.watchdogTimer);
+        session.watchdogTimer = null;
+      }
+
+      const boom = lastDisconnect?.error as Boom | undefined;
+      const statusCode = boom?.output?.statusCode;
       session.status = "disconnected";
       session.qrCode = null;
       activeSessions.delete(sessionId);
@@ -337,27 +413,39 @@ export async function startSession(sessionId: string): Promise<void> {
         .where(eq(sessionsTable.id, sessionId))
         .catch(() => {});
 
-      // Decide whether to reconnect
-      const noReconnect =
-        statusCode === DisconnectReason.loggedOut ||   // User logged out on phone
-        statusCode === DisconnectReason.forbidden ||   // Account banned / revoked
-        statusCode === DisconnectReason.badSession;    // Corrupt creds — need re-link
+      if (stoppedSessions.has(sessionId)) return;
 
-      if (noReconnect) {
-        logger.warn({ sessionId, statusCode }, "Not reconnecting — session ended permanently");
-        if (statusCode === DisconnectReason.badSession) {
-          // Delete corrupted auth data so the user can re-link
-          const sessionDir = getSessionDir(sessionId);
-          if (fs.existsSync(sessionDir)) fs.rmSync(sessionDir, { recursive: true, force: true });
-          await db
-            .update(sessionsTable)
-            .set({ status: "pending", authData: null, updatedAt: new Date() })
-            .where(eq(sessionsTable.id, sessionId))
-            .catch(() => {});
-        }
-      } else {
-        scheduleReconnect(sessionId);
+      if (statusCode && PERMANENT_DISCONNECT_CODES.has(statusCode)) {
+        logger.warn({ sessionId, statusCode }, "Not reconnecting — session ended permanently (logged out or banned)");
+        // Clear the now-invalid auth files so the user can re-link with a fresh QR
+        const dir = getSessionDir(sessionId);
+        if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+        await db
+          .update(sessionsTable)
+          .set({ status: "disconnected", phone: null, qrCode: null, authData: null, updatedAt: new Date() })
+          .where(eq(sessionsTable.id, sessionId))
+          .catch(() => {});
+        return;
       }
+
+      if (statusCode && CLEAR_AUTH_CODES.has(statusCode)) {
+        logger.warn({ sessionId, statusCode }, "Corrupt session — clearing auth files and re-linking");
+        const dir = getSessionDir(sessionId);
+        if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+        await db
+          .update(sessionsTable)
+          .set({ status: "pending", authData: null, updatedAt: new Date() })
+          .where(eq(sessionsTable.id, sessionId))
+          .catch(() => {});
+        // Reconnect immediately to show QR code
+        scheduleReconnect(sessionId, 1_000);
+        return;
+      }
+
+      // For restartRequired, connectionReplaced, timedOut, connectionClosed, etc.:
+      // reconnect with a short delay on first attempt
+      const isRestartRequired = statusCode === DisconnectReason.restartRequired;
+      scheduleReconnect(sessionId, isRestartRequired ? 1_000 : undefined);
     }
   });
 
@@ -393,7 +481,6 @@ export async function startSession(sessionId: string): Promise<void> {
         lastMessage: null,
       });
     }
-    // Batch-persist so ALL chats show up in the list immediately
     saveChatsBatch(sessionId, chats.map((c) => ({ id: c.id, name: c.name, unreadCount: c.unreadCount ?? 0 }))).catch(() => {});
   });
 
@@ -410,21 +497,20 @@ export async function startSession(sessionId: string): Promise<void> {
     }
   });
 
-  // ── Full history sync (fires repeatedly until isLatest=true) ────────────────
+  // ── Full history sync ────────────────────────────────────────────────────────
   //
-  // This event is what delivers ALL past messages when syncFullHistory=true.
-  // WhatsApp sends history in multiple batches ordered newest→oldest.
-  // We save every batch to the DB so nothing is lost.
+  // Fires repeatedly (newest→oldest) when a device is newly linked.
+  // With syncFullHistory=true this delivers ALL messages ever sent/received.
+  // Each batch is saved immediately — if the connection drops mid-sync, any
+  // already-saved batches remain in the DB and won't be re-downloaded.
   socket.ev.on("messaging-history.set", async ({ chats, contacts, messages, isLatest, progress }) => {
     logger.info(
       { sessionId, chatCount: chats.length, msgCount: messages.length, isLatest, progress },
       "History batch received"
     );
 
-    // Update in-memory contacts
     for (const c of contacts) upsertContact(c);
 
-    // Update in-memory chats
     for (const chat of chats) {
       const existing = session.chats.get(chat.id);
       if (!existing) {
@@ -437,7 +523,6 @@ export async function startSession(sessionId: string): Promise<void> {
       }
     }
 
-    // Persist chats batch to DB
     if (chats.length > 0) {
       await saveChatsBatch(
         sessionId,
@@ -445,7 +530,7 @@ export async function startSession(sessionId: string): Promise<void> {
       ).catch(() => {});
     }
 
-    // Keep historical messages in memory (for media access) + persist to DB
+    // Keep raw proto in memory for media; persist text to DB
     for (const msg of messages) {
       const chatId = msg.key.remoteJid;
       if (!chatId) continue;
@@ -454,11 +539,10 @@ export async function startSession(sessionId: string): Promise<void> {
       session.messages.set(chatId, existing);
     }
 
-    // Batch-insert all historical messages into DB
     if (messages.length > 0) {
       await saveMessagesBatch(sessionId, messages).catch(() => {});
 
-      // Update each chat's lastMessage using the newest message we saw in this batch
+      // Update each chat's lastMessage from this batch
       const latestByChat = new Map<string, proto.IWebMessageInfo>();
       for (const msg of messages) {
         const chatId = msg.key.remoteJid;
@@ -474,7 +558,7 @@ export async function startSession(sessionId: string): Promise<void> {
     }
 
     if (isLatest) {
-      logger.info({ sessionId }, "Full history sync complete");
+      logger.info({ sessionId }, "Full history sync complete — all messages saved to DB");
     }
   });
 
@@ -496,6 +580,9 @@ export async function startSession(sessionId: string): Promise<void> {
     for (const msg of msgs) {
       const chatId = msg.key.remoteJid;
       if (!chatId) continue;
+
+      // Update heartbeat on any incoming message
+      session.lastHeartbeat = Date.now();
 
       const existing = session.messages.get(chatId) ?? [];
       existing.push(msg);
@@ -526,11 +613,16 @@ export async function startSession(sessionId: string): Promise<void> {
 }
 
 export async function stopSession(sessionId: string): Promise<void> {
-  // Cancel any pending reconnect by marking it as permanently ended
+  // Mark as permanently stopped so reconnect logic never fires
+  stoppedSessions.add(sessionId);
   reconnectAttempts.delete(sessionId);
 
   const session = activeSessions.get(sessionId);
   if (session) {
+    if (session.watchdogTimer) {
+      clearInterval(session.watchdogTimer);
+      session.watchdogTimer = null;
+    }
     try { await session.socket.logout(); } catch { /* ignore */ }
     try { session.socket.end(undefined); } catch { /* ignore */ }
     activeSessions.delete(sessionId);
@@ -624,7 +716,6 @@ function resolveContactInfo(
 export async function getChats(sessionId: string): Promise<ChatInfo[]> {
   const session = activeSessions.get(sessionId) ?? null;
 
-  // Load ALL chats from DB — this includes historical contacts from full sync
   const dbChats = await db
     .select()
     .from(chatsTable)
@@ -632,7 +723,6 @@ export async function getChats(sessionId: string): Promise<ChatInfo[]> {
 
   const resultMap = new Map<string, ChatInfo>();
 
-  // 1. Seed from DB (covers ALL ever-seen contacts)
   for (const dbChat of dbChats) {
     if (dbChat.chatId === "status@broadcast" || dbChat.chatId.endsWith("@broadcast")) continue;
     const { name, phone } = resolveContactInfo(dbChat.chatId, dbChat.name, session);
@@ -648,7 +738,6 @@ export async function getChats(sessionId: string): Promise<ChatInfo[]> {
     });
   }
 
-  // 2. Overlay in-memory (live unreadCount, fresh contact names, latest message)
   if (session) {
     for (const [chatId, chat] of session.chats) {
       if (chatId === "status@broadcast" || chatId.endsWith("@broadcast")) continue;
@@ -841,12 +930,29 @@ export async function downloadMedia(
   }
 }
 
+/**
+ * Manually trigger a reconnect for a session that is currently disconnected.
+ * Clears the stoppedSessions guard so it can reconnect, then calls startSession.
+ */
+export async function reconnectSession(sessionId: string): Promise<void> {
+  // Remove from stopped set so reconnect logic can fire
+  stoppedSessions.delete(sessionId);
+  // Reset backoff so the first attempt is fast
+  reconnectAttempts.delete(sessionId);
+
+  await db
+    .update(sessionsTable)
+    .set({ status: "pending", updatedAt: new Date() })
+    .where(eq(sessionsTable.id, sessionId))
+    .catch(() => {});
+
+  await startSession(sessionId);
+}
+
 export async function restoreAllSessions(): Promise<void> {
   try {
     const sessions = await db.select().from(sessionsTable);
     for (const session of sessions) {
-      // Always try to restore if auth files exist on disk —
-      // a "disconnected" status may just mean the server restarted.
       const sessionDir = getSessionDir(session.id);
       const hasAuthFiles =
         fs.existsSync(sessionDir) &&
@@ -858,7 +964,6 @@ export async function restoreAllSessions(): Promise<void> {
         (session.status === "disconnected" && hasAuthFiles);
 
       if (shouldRestore) {
-        // Reset to pending in DB so the UI shows it's trying to connect
         await db
           .update(sessionsTable)
           .set({ status: "pending", updatedAt: new Date() })

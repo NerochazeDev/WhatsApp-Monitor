@@ -8,7 +8,7 @@ import {
   useGetSessionQr,
 } from "@workspace/api-client-react";
 import { useQueryClient, useQuery } from "@tanstack/react-query";
-import { Plus, Trash2, Smartphone, Loader2, QrCode, Hash, CheckCircle2, Copy } from "lucide-react";
+import { Plus, Trash2, Smartphone, Loader2, QrCode, Hash, CheckCircle2, Copy, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -35,12 +35,15 @@ function QrScanner({ sessionId }: { sessionId: string }) {
       <div className="bg-white p-4 rounded-2xl shadow-lg">
         <img src={qrData.qrCode} alt="WhatsApp QR Code" className="w-56 h-56 object-contain" />
       </div>
-      <ol className="text-sm text-muted-foreground text-left list-decimal list-inside space-y-1.5 w-full">
-        <li>Open WhatsApp on your phone</li>
-        <li>Tap <strong className="text-foreground">Settings → Linked Devices</strong></li>
-        <li>Tap <strong className="text-foreground">Link a Device</strong></li>
-        <li>Point your phone camera at this QR code</li>
-      </ol>
+      <div className="w-full p-3 rounded-xl bg-primary/10 border border-primary/20">
+        <p className="text-xs text-primary font-medium mb-1.5">Get ALL history from day 1:</p>
+        <ol className="text-xs text-muted-foreground list-decimal list-inside space-y-1">
+          <li>Open WhatsApp → <strong className="text-foreground">Settings → Linked Devices</strong></li>
+          <li>Tap <strong className="text-foreground">Link a Device</strong></li>
+          <li>Point camera at this QR code</li>
+          <li>WhatsApp will sync your <strong className="text-foreground">full message history</strong></li>
+        </ol>
+      </div>
     </div>
   );
 }
@@ -53,7 +56,6 @@ function PairingCodeLinker({ sessionId, onSuccess }: { sessionId: string; onSucc
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
-  // Poll session status so the dialog auto-closes when connected
   useQuery({
     queryKey: ["session-status-poll", sessionId],
     queryFn: async () => {
@@ -169,20 +171,20 @@ function PairingCodeLinker({ sessionId, onSuccess }: { sessionId: string; onSucc
 
 // ── Main Page ─────────────────────────────────────────────────────────────────
 type LinkMethod = "qr" | "phone";
-type Step = "choose" | "linking";
 
 export default function AccountsPage() {
   const queryClient = useQueryClient();
 
-  // Step 1 state
   const [dialogOpen, setDialogOpen] = useState(false);
   const [sessionName, setSessionName] = useState("");
   const [linkMethod, setLinkMethod] = useState<LinkMethod>("qr");
 
-  // Step 2 state
   const [linkingSessionId, setLinkingSessionId] = useState<string | null>(null);
   const [linkingMethod, setLinkingMethod] = useState<LinkMethod>("qr");
   const [linkingDialogOpen, setLinkingDialogOpen] = useState(false);
+
+  // Track which sessions are currently being reconnected
+  const [reconnecting, setReconnecting] = useState<Set<string>>(new Set());
 
   const { data: sessions = [], isLoading } = useListSessions({
     query: { refetchInterval: 3000 },
@@ -219,7 +221,7 @@ export default function AccountsPage() {
   const handleDelete = (id: string, e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    if (confirm("Are you sure you want to disconnect this account?")) {
+    if (confirm("Remove this account? All saved messages will be deleted.")) {
       deleteSession.mutate(
         { sessionId: id },
         { onSuccess: () => queryClient.invalidateQueries({ queryKey: getListSessionsQueryKey() }) }
@@ -227,10 +229,24 @@ export default function AccountsPage() {
     }
   };
 
-  const openLinkDialog = (sessionId: string) => {
-    setLinkingSessionId(sessionId);
-    setLinkingMethod("qr");
-    setLinkingDialogOpen(true);
+  const handleRelink = async (id: string, e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setReconnecting((prev) => new Set(prev).add(id));
+    try {
+      await fetch(`/api/sessions/${id}/reconnect`, { method: "POST" });
+      queryClient.invalidateQueries({ queryKey: getListSessionsQueryKey() });
+      // Open the QR dialog so user can scan
+      setLinkingSessionId(id);
+      setLinkingMethod("qr");
+      setLinkingDialogOpen(true);
+    } finally {
+      setReconnecting((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    }
   };
 
   return (
@@ -265,7 +281,7 @@ export default function AccountsPage() {
             <div className="space-y-1">
               <h2 className="text-lg font-semibold">No Linked Devices</h2>
               <p className="text-sm text-muted-foreground max-w-[250px]">
-                Link a device to start monitoring your WhatsApp chats.
+                Link a WhatsApp account to start monitoring chats and get full message history.
               </p>
             </div>
             <Button
@@ -290,17 +306,19 @@ export default function AccountsPage() {
                   onClick={(e) => {
                     if (session.status === "pending") {
                       e.preventDefault();
-                      openLinkDialog(session.id);
+                      setLinkingSessionId(session.id);
+                      setLinkingMethod("qr");
+                      setLinkingDialogOpen(true);
                     }
                   }}
                 >
-                  <div className="flex items-center gap-4">
+                  <div className="flex items-center gap-4 min-w-0">
                     <div className="w-12 h-12 rounded-full bg-secondary flex items-center justify-center flex-shrink-0">
                       <Smartphone className="w-6 h-6 text-foreground" />
                     </div>
-                    <div className="flex flex-col gap-0.5">
-                      <span className="font-semibold text-foreground">{session.name}</span>
-                      <span className="text-sm text-muted-foreground">
+                    <div className="flex flex-col gap-0.5 min-w-0">
+                      <span className="font-semibold text-foreground truncate">{session.name}</span>
+                      <span className="text-sm text-muted-foreground truncate">
                         {session.phone ? `+${session.phone}` : "Not yet connected"}
                       </span>
                       <div className="mt-0.5">
@@ -315,24 +333,53 @@ export default function AccountsPage() {
                           </Badge>
                         )}
                         {session.status === "disconnected" && (
-                          <Badge className="bg-destructive/20 text-destructive hover:bg-destructive/20 text-xs px-2 py-0 border-0" variant="destructive">
-                            Disconnected
+                          <Badge className="bg-destructive/20 text-destructive hover:bg-destructive/20 text-xs px-2 py-0 border-0">
+                            Disconnected — tap Re-link
                           </Badge>
                         )}
                       </div>
                     </div>
                   </div>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    onClick={(e) => handleDelete(session.id, e)}
-                    className="text-muted-foreground hover:text-destructive hover:bg-destructive/10 -mr-2"
-                  >
-                    <Trash2 className="w-5 h-5" />
-                  </Button>
+
+                  <div className="flex items-center gap-1 flex-shrink-0 ml-2">
+                    {/* Re-link button for disconnected sessions */}
+                    {session.status === "disconnected" && (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        onClick={(e) => handleRelink(session.id, e)}
+                        disabled={reconnecting.has(session.id)}
+                        className="text-primary hover:bg-primary/10 w-9 h-9"
+                        title="Re-link this account"
+                      >
+                        {reconnecting.has(session.id) ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-4 h-4" />
+                        )}
+                      </Button>
+                    )}
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      onClick={(e) => handleDelete(session.id, e)}
+                      className="text-muted-foreground hover:text-destructive hover:bg-destructive/10 w-9 h-9"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </Button>
+                  </div>
                 </div>
               </Link>
             ))}
+          </div>
+        )}
+
+        {/* Info banner */}
+        {sessions.length > 0 && (
+          <div className="mx-1 p-3 rounded-xl bg-secondary/50 border border-border">
+            <p className="text-xs text-muted-foreground leading-relaxed">
+              <strong className="text-foreground">Full history tip:</strong> When you link or re-link an account, WhatsApp automatically sends your <strong className="text-foreground">entire message history</strong> from the very beginning — all chats, all messages, all media. This is saved permanently to the database.
+            </p>
           </div>
         )}
       </main>
@@ -357,7 +404,6 @@ export default function AccountsPage() {
               />
             </div>
 
-            {/* Method selector */}
             <div className="space-y-1.5">
               <Label>Linking method</Label>
               <div className="grid grid-cols-2 gap-3">
@@ -411,7 +457,15 @@ export default function AccountsPage() {
       </Dialog>
 
       {/* ── Step 2: QR or Pairing Code ── */}
-      <Dialog open={linkingDialogOpen} onOpenChange={(open) => { if (!open) { setLinkingDialogOpen(false); setLinkingSessionId(null); } }}>
+      <Dialog
+        open={linkingDialogOpen}
+        onOpenChange={(open) => {
+          if (!open) {
+            setLinkingDialogOpen(false);
+            setLinkingSessionId(null);
+          }
+        }}
+      >
         <DialogContent className="sm:max-w-sm w-[92%] rounded-2xl mx-auto dark border-border bg-card">
           <DialogHeader>
             <DialogTitle>
@@ -419,7 +473,7 @@ export default function AccountsPage() {
             </DialogTitle>
             <DialogDescription>
               {linkingMethod === "qr"
-                ? "Scan with your WhatsApp camera to link"
+                ? "Scan with your WhatsApp camera to link and sync all history"
                 : "Enter your number to receive a pairing code"}
             </DialogDescription>
           </DialogHeader>

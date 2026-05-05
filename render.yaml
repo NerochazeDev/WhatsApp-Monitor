@@ -1,0 +1,56 @@
+########################################################################
+# Render deployment configuration
+# Docs: https://render.com/docs/blueprint-spec
+#
+# Deploy steps:
+#   1. Connect your GitHub repo to Render.
+#   2. Create a new "Blueprint" in the Render dashboard and point it here.
+#   3. Render will create the database and web service automatically.
+#   4. Add SESSION_SECRET in the Render environment variable settings
+#      (or let Render auto-generate it by keeping the generateValue flag).
+#   5. Under the web service's Disk settings, mount a 10 GB disk at
+#      /app/artifacts/api-server/whatsapp-sessions so auth credentials
+#      survive redeploys.
+########################################################################
+
+services:
+  # ── Single web service: API + React frontend ─────────────────────────
+  - type: web
+    name: whatsapp-monitor
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: starter         # upgrade to standard/pro for more RAM (Baileys is heavy)
+    region: oregon        # pick the region closest to your users
+    healthCheckPath: /api/healthz
+
+    envVars:
+      - key: NODE_ENV
+        value: production
+
+      - key: PORT
+        value: 8080
+
+      # Injected automatically from the managed database below
+      - key: DATABASE_URL
+        fromDatabase:
+          name: whatsapp-monitor-db
+          property: connectionString
+
+      # Auto-generated secure random value — used for Express sessions
+      - key: SESSION_SECRET
+        generateValue: true
+
+    # Persistent disk for WhatsApp auth credentials.
+    # Without this, every redeploy logs out all linked accounts!
+    disk:
+      name: whatsapp-sessions
+      mountPath: /app/artifacts/api-server/whatsapp-sessions
+      sizeGB: 10
+
+# ── Managed PostgreSQL ────────────────────────────────────────────────
+databases:
+  - name: whatsapp-monitor-db
+    plan: free           # upgrade to starter/standard for production workloads
+    region: oregon
+    postgresMajorVersion: 16
