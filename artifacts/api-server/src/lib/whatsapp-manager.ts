@@ -17,10 +17,7 @@ import { eq, and, desc, lt, sql } from "drizzle-orm";
 import QRCode from "qrcode";
 
 const SESSIONS_DIR = path.join(process.cwd(), "whatsapp-sessions");
-
-if (!fs.existsSync(SESSIONS_DIR)) {
-  fs.mkdirSync(SESSIONS_DIR, { recursive: true });
-}
+if (!fs.existsSync(SESSIONS_DIR)) fs.mkdirSync(SESSIONS_DIR, { recursive: true });
 
 export interface ChatInfo {
   id: string;
@@ -66,21 +63,49 @@ interface ActiveSession {
   status: "pending" | "connected" | "disconnected";
   phone: string | null;
   chats: Map<string, ChatEntry>;
-  // In-memory messages are still kept for media download access (raw proto objects)
   messages: Map<string, proto.IWebMessageInfo[]>;
-  // contacts keyed by their JID (e.g. "1234@s.whatsapp.net")
   contacts: Map<string, Contact>;
-  // LID value → phone JID  (e.g. "88253541658830" → "1234@s.whatsapp.net")
   lidToJid: Map<string, string>;
 }
 
 const activeSessions = new Map<string, ActiveSession>();
+// Exponential backoff tracker: sessionId → attempt count
+const reconnectAttempts = new Map<string, number>();
 
 function getSessionDir(sessionId: string): string {
   return path.join(SESSIONS_DIR, sessionId);
 }
 
-// ── DB helpers (fire-and-forget, never block event handlers) ─────────────────
+// ── Message text/type helpers ─────────────────────────────────────────────────
+
+function extractMessageText(msg: proto.IWebMessageInfo): string {
+  const m = msg.message;
+  if (!m) return "";
+  if (m.conversation) return m.conversation;
+  if (m.extendedTextMessage?.text) return m.extendedTextMessage.text;
+  if (m.imageMessage?.caption) return "[Image] " + m.imageMessage.caption;
+  if (m.imageMessage) return "[Image]";
+  if (m.videoMessage?.caption) return "[Video] " + m.videoMessage.caption;
+  if (m.videoMessage) return "[Video]";
+  if (m.audioMessage) return "[Audio]";
+  if (m.documentMessage) return "[Document] " + (m.documentMessage.fileName || "");
+  if (m.stickerMessage) return "[Sticker]";
+  return "[Message]";
+}
+
+function getMessageType(msg: proto.IWebMessageInfo): MessageInfo["type"] {
+  const m = msg.message;
+  if (!m) return "other";
+  if (m.conversation || m.extendedTextMessage) return "text";
+  if (m.imageMessage) return "image";
+  if (m.videoMessage) return "video";
+  if (m.audioMessage) return "audio";
+  if (m.documentMessage) return "document";
+  if (m.stickerMessage) return "sticker";
+  return "other";
+}
+
+// ── DB helpers (fire-and-forget) ──────────────────────────────────────────────
 
 function saveMessageToDB(
   sessionId: string,
@@ -101,6 +126,37 @@ function saveMessageToDB(
     })
     .onConflictDoNothing()
     .catch((err) => logger.error({ err }, "Failed to save message to DB"));
+}
+
+/**
+ * Bulk-save a batch of messages — used for history sync where we can receive
+ * thousands of messages at once.
+ */
+async function saveMessagesBatch(
+  sessionId: string,
+  msgs: proto.IWebMessageInfo[]
+) {
+  const CHUNK = 200;
+  const valid = msgs.filter((m) => m.key.id && m.key.remoteJid);
+  for (let i = 0; i < valid.length; i += CHUNK) {
+    const chunk = valid.slice(i, i + CHUNK);
+    await db
+      .insert(messagesTable)
+      .values(
+        chunk.map((msg) => ({
+          sessionId,
+          chatId: msg.key.remoteJid!,
+          messageId: msg.key.id!,
+          fromMe: msg.key.fromMe ?? false,
+          body: extractMessageText(msg),
+          type: getMessageType(msg),
+          timestamp: Number(msg.messageTimestamp) || 0,
+          senderName: msg.pushName || null,
+        }))
+      )
+      .onConflictDoNothing()
+      .catch((err) => logger.error({ err }, "Failed to batch-save messages"));
+  }
 }
 
 function saveChatToDB(
@@ -134,11 +190,9 @@ function saveChatToDB(
     .onConflictDoUpdate({
       target: [chatsTable.sessionId, chatsTable.chatId],
       set: {
-        // Only overwrite name if we have a better one
         name: sql`COALESCE(EXCLUDED.name, ${chatsTable.name})`,
-        // Only overwrite lastMessage if we have a newer one
         lastMessage: sql`COALESCE(EXCLUDED.last_message, ${chatsTable.lastMessage})`,
-        lastMessageTime: sql`COALESCE(EXCLUDED.last_message_time, ${chatsTable.lastMessageTime})`,
+        lastMessageTime: sql`GREATEST(COALESCE(EXCLUDED.last_message_time, '1970-01-01'), COALESCE(${chatsTable.lastMessageTime}, '1970-01-01'))`,
         unreadCount: sql`EXCLUDED.unread_count`,
         updatedAt: sql`EXCLUDED.updated_at`,
       },
@@ -146,13 +200,65 @@ function saveChatToDB(
     .catch((err) => logger.error({ err }, "Failed to save chat to DB"));
 }
 
+async function saveChatsBatch(
+  sessionId: string,
+  chats: Array<{ id: string; name?: string | null; lastMessage?: proto.IWebMessageInfo | null; unreadCount?: number }>
+) {
+  const CHUNK = 100;
+  const valid = chats.filter((c) => c.id && c.id !== "status@broadcast" && !c.id.endsWith("@broadcast"));
+  for (let i = 0; i < valid.length; i += CHUNK) {
+    const chunk = valid.slice(i, i + CHUNK);
+    await db
+      .insert(chatsTable)
+      .values(
+        chunk.map((c) => ({
+          sessionId,
+          chatId: c.id,
+          name: c.name || null,
+          phone: c.id.endsWith("@g.us") ? null : c.id.split(":")[0].split("@")[0],
+          isGroup: c.id.endsWith("@g.us"),
+          lastMessage: c.lastMessage ? extractMessageText(c.lastMessage) : null,
+          lastMessageTime: c.lastMessage?.messageTimestamp
+            ? new Date(Number(c.lastMessage.messageTimestamp) * 1000)
+            : null,
+          unreadCount: c.unreadCount ?? 0,
+          updatedAt: new Date(),
+        }))
+      )
+      .onConflictDoUpdate({
+        target: [chatsTable.sessionId, chatsTable.chatId],
+        set: {
+          name: sql`COALESCE(EXCLUDED.name, ${chatsTable.name})`,
+          lastMessage: sql`COALESCE(EXCLUDED.last_message, ${chatsTable.lastMessage})`,
+          lastMessageTime: sql`GREATEST(COALESCE(EXCLUDED.last_message_time, '1970-01-01'), COALESCE(${chatsTable.lastMessageTime}, '1970-01-01'))`,
+          unreadCount: sql`EXCLUDED.unread_count`,
+          updatedAt: sql`EXCLUDED.updated_at`,
+        },
+      })
+      .catch((err) => logger.error({ err }, "Failed to batch-save chats"));
+  }
+}
+
+// ── Reconnect with exponential backoff ────────────────────────────────────────
+
+function scheduleReconnect(sessionId: string): void {
+  const attempts = reconnectAttempts.get(sessionId) ?? 0;
+  // Backoff: 2s, 4s, 8s, 16s, 32s … capped at 60s
+  const delay = Math.min(2000 * Math.pow(2, attempts), 60_000);
+  reconnectAttempts.set(sessionId, attempts + 1);
+  logger.info({ sessionId, attempt: attempts + 1, delayMs: delay }, "Scheduling reconnect");
+  setTimeout(() => {
+    startSession(sessionId).catch((err) =>
+      logger.error({ err, sessionId }, "Reconnect attempt failed")
+    );
+  }, delay);
+}
+
 // ── Session lifecycle ─────────────────────────────────────────────────────────
 
 export async function startSession(sessionId: string): Promise<void> {
   const sessionDir = getSessionDir(sessionId);
-  if (!fs.existsSync(sessionDir)) {
-    fs.mkdirSync(sessionDir, { recursive: true });
-  }
+  if (!fs.existsSync(sessionDir)) fs.mkdirSync(sessionDir, { recursive: true });
 
   const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
   const { version } = await fetchLatestBaileysVersion();
@@ -164,7 +270,8 @@ export async function startSession(sessionId: string): Promise<void> {
     auth: state,
     logger: baileysLogger,
     printQRInTerminal: false,
-    syncFullHistory: false,
+    // Enable full history so WhatsApp sends all past messages when linking
+    syncFullHistory: true,
     markOnlineOnConnect: false,
   });
 
@@ -184,6 +291,7 @@ export async function startSession(sessionId: string): Promise<void> {
 
   socket.ev.on("creds.update", saveCreds);
 
+  // ── Connection state ────────────────────────────────────────────────────────
   socket.ev.on("connection.update", async (update) => {
     const { connection, lastDisconnect, qr } = update;
 
@@ -201,32 +309,55 @@ export async function startSession(sessionId: string): Promise<void> {
       }
     }
 
-    if (connection === "close") {
-      const shouldReconnect =
-        (lastDisconnect?.error as Boom)?.output?.statusCode !== DisconnectReason.loggedOut;
-
-      session.status = "disconnected";
-      session.qrCode = null;
-      await db
-        .update(sessionsTable)
-        .set({ status: "disconnected", qrCode: null, updatedAt: new Date() })
-        .where(eq(sessionsTable.id, sessionId));
-
-      activeSessions.delete(sessionId);
-
-      if (shouldReconnect) {
-        setTimeout(() => startSession(sessionId), 5000);
-      }
-    } else if (connection === "open") {
+    if (connection === "open") {
+      // Successful connection — reset backoff counter
+      reconnectAttempts.delete(sessionId);
       session.status = "connected";
       session.qrCode = null;
       const phone = socket.user?.id?.split(":")[0] || null;
       session.phone = phone;
-
+      logger.info({ sessionId, phone }, "WhatsApp session connected");
       await db
         .update(sessionsTable)
         .set({ status: "connected", phone, qrCode: null, updatedAt: new Date() })
         .where(eq(sessionsTable.id, sessionId));
+    }
+
+    if (connection === "close") {
+      const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
+      session.status = "disconnected";
+      session.qrCode = null;
+      activeSessions.delete(sessionId);
+
+      logger.info({ sessionId, statusCode }, "WhatsApp connection closed");
+
+      await db
+        .update(sessionsTable)
+        .set({ status: "disconnected", qrCode: null, updatedAt: new Date() })
+        .where(eq(sessionsTable.id, sessionId))
+        .catch(() => {});
+
+      // Decide whether to reconnect
+      const noReconnect =
+        statusCode === DisconnectReason.loggedOut ||   // User logged out on phone
+        statusCode === DisconnectReason.forbidden ||   // Account banned / revoked
+        statusCode === DisconnectReason.badSession;    // Corrupt creds — need re-link
+
+      if (noReconnect) {
+        logger.warn({ sessionId, statusCode }, "Not reconnecting — session ended permanently");
+        if (statusCode === DisconnectReason.badSession) {
+          // Delete corrupted auth data so the user can re-link
+          const sessionDir = getSessionDir(sessionId);
+          if (fs.existsSync(sessionDir)) fs.rmSync(sessionDir, { recursive: true, force: true });
+          await db
+            .update(sessionsTable)
+            .set({ status: "pending", authData: null, updatedAt: new Date() })
+            .where(eq(sessionsTable.id, sessionId))
+            .catch(() => {});
+        }
+      } else {
+        scheduleReconnect(sessionId);
+      }
     }
   });
 
@@ -246,9 +377,9 @@ export async function startSession(sessionId: string): Promise<void> {
     for (const c of contacts) upsertContact(c);
   });
   socket.ev.on("contacts.update", (updates) => {
-    for (const update of updates) {
-      const existing = session.contacts.get(update.id) ?? ({ id: update.id } as Contact);
-      upsertContact({ ...existing, ...update } as Contact);
+    for (const u of updates) {
+      const existing = session.contacts.get(u.id) ?? ({ id: u.id } as Contact);
+      upsertContact({ ...existing, ...u } as Contact);
     }
   });
 
@@ -261,9 +392,9 @@ export async function startSession(sessionId: string): Promise<void> {
         unreadCount: chat.unreadCount ?? 0,
         lastMessage: null,
       });
-      // Persist to DB so all chats are visible even without messages
-      saveChatToDB(sessionId, chat.id, chat.name ?? null, null, chat.unreadCount ?? 0);
     }
+    // Batch-persist so ALL chats show up in the list immediately
+    saveChatsBatch(sessionId, chats.map((c) => ({ id: c.id, name: c.name, unreadCount: c.unreadCount ?? 0 }))).catch(() => {});
   });
 
   socket.ev.on("chats.upsert", (chats) => {
@@ -279,20 +410,84 @@ export async function startSession(sessionId: string): Promise<void> {
     }
   });
 
-  // ── Message events ──────────────────────────────────────────────────────────
+  // ── Full history sync (fires repeatedly until isLatest=true) ────────────────
+  //
+  // This event is what delivers ALL past messages when syncFullHistory=true.
+  // WhatsApp sends history in multiple batches ordered newest→oldest.
+  // We save every batch to the DB so nothing is lost.
+  socket.ev.on("messaging-history.set", async ({ chats, contacts, messages, isLatest, progress }) => {
+    logger.info(
+      { sessionId, chatCount: chats.length, msgCount: messages.length, isLatest, progress },
+      "History batch received"
+    );
+
+    // Update in-memory contacts
+    for (const c of contacts) upsertContact(c);
+
+    // Update in-memory chats
+    for (const chat of chats) {
+      const existing = session.chats.get(chat.id);
+      if (!existing) {
+        session.chats.set(chat.id, {
+          id: chat.id,
+          name: chat.name,
+          unreadCount: chat.unreadCount ?? 0,
+          lastMessage: null,
+        });
+      }
+    }
+
+    // Persist chats batch to DB
+    if (chats.length > 0) {
+      await saveChatsBatch(
+        sessionId,
+        chats.map((c) => ({ id: c.id, name: c.name, unreadCount: c.unreadCount ?? 0 }))
+      ).catch(() => {});
+    }
+
+    // Keep historical messages in memory (for media access) + persist to DB
+    for (const msg of messages) {
+      const chatId = msg.key.remoteJid;
+      if (!chatId) continue;
+      const existing = session.messages.get(chatId) ?? [];
+      existing.push(msg);
+      session.messages.set(chatId, existing);
+    }
+
+    // Batch-insert all historical messages into DB
+    if (messages.length > 0) {
+      await saveMessagesBatch(sessionId, messages).catch(() => {});
+
+      // Update each chat's lastMessage using the newest message we saw in this batch
+      const latestByChat = new Map<string, proto.IWebMessageInfo>();
+      for (const msg of messages) {
+        const chatId = msg.key.remoteJid;
+        if (!chatId || chatId === "status@broadcast" || chatId.endsWith("@broadcast")) continue;
+        const existing = latestByChat.get(chatId);
+        if (!existing || Number(msg.messageTimestamp) > Number(existing.messageTimestamp)) {
+          latestByChat.set(chatId, msg);
+        }
+      }
+      for (const [chatId, msg] of latestByChat) {
+        saveChatToDB(sessionId, chatId, undefined, msg, undefined);
+      }
+    }
+
+    if (isLatest) {
+      logger.info({ sessionId }, "Full history sync complete");
+    }
+  });
+
+  // ── Real-time message events ────────────────────────────────────────────────
   socket.ev.on("messages.set", ({ messages: msgs }) => {
     for (const msg of msgs) {
       const chatId = msg.key.remoteJid;
       if (!chatId) continue;
-
-      // Keep raw proto in memory for media downloads
       const existing = session.messages.get(chatId) ?? [];
       existing.push(msg);
       session.messages.set(chatId, existing);
-
       const chat = session.chats.get(chatId);
       if (chat) chat.lastMessage = msg;
-
       saveMessageToDB(sessionId, chatId, msg);
     }
   });
@@ -302,15 +497,11 @@ export async function startSession(sessionId: string): Promise<void> {
       const chatId = msg.key.remoteJid;
       if (!chatId) continue;
 
-      // Keep raw proto in memory for media downloads
       const existing = session.messages.get(chatId) ?? [];
       existing.push(msg);
       session.messages.set(chatId, existing);
-
-      // Persist message to DB
       saveMessageToDB(sessionId, chatId, msg);
 
-      // status@broadcast — tracked in messages only, no chat entry
       if (chatId === "status@broadcast") continue;
 
       let chat = session.chats.get(chatId);
@@ -322,30 +513,22 @@ export async function startSession(sessionId: string): Promise<void> {
             : isGroup
             ? "Group"
             : chatId.split("@")[0];
-        chat = {
-          id: chatId,
-          name,
-          unreadCount: msg.key.fromMe ? 0 : 1,
-          lastMessage: msg,
-        };
+        chat = { id: chatId, name, unreadCount: msg.key.fromMe ? 0 : 1, lastMessage: msg };
         session.chats.set(chatId, chat);
       } else {
-        if (!msg.key.fromMe && msg.pushName && !chat.name) {
-          chat.name = msg.pushName;
-        }
+        if (!msg.key.fromMe && msg.pushName && !chat.name) chat.name = msg.pushName;
         chat.lastMessage = msg;
-        if (!msg.key.fromMe) {
-          chat.unreadCount = (chat.unreadCount ?? 0) + 1;
-        }
+        if (!msg.key.fromMe) chat.unreadCount = (chat.unreadCount ?? 0) + 1;
       }
-
-      // Persist chat metadata to DB
       saveChatToDB(sessionId, chatId, chat.name, msg, chat.unreadCount);
     }
   });
 }
 
 export async function stopSession(sessionId: string): Promise<void> {
+  // Cancel any pending reconnect by marking it as permanently ended
+  reconnectAttempts.delete(sessionId);
+
   const session = activeSessions.get(sessionId);
   if (session) {
     try { await session.socket.logout(); } catch { /* ignore */ }
@@ -354,11 +537,8 @@ export async function stopSession(sessionId: string): Promise<void> {
   }
 
   const sessionDir = getSessionDir(sessionId);
-  if (fs.existsSync(sessionDir)) {
-    fs.rmSync(sessionDir, { recursive: true, force: true });
-  }
+  if (fs.existsSync(sessionDir)) fs.rmSync(sessionDir, { recursive: true, force: true });
 
-  // Clean up DB records for this session
   await db.delete(chatsTable).where(eq(chatsTable.sessionId, sessionId)).catch(() => {});
   await db.delete(messagesTable).where(eq(messagesTable.sessionId, sessionId)).catch(() => {});
 }
@@ -370,9 +550,7 @@ export function getSessionStatus(sessionId: string): {
   phone: string | null;
 } {
   const session = activeSessions.get(sessionId);
-  if (!session) {
-    return { status: "disconnected", qrCode: null, pairingCode: null, phone: null };
-  }
+  if (!session) return { status: "disconnected", qrCode: null, pairingCode: null, phone: null };
   return {
     status: session.status,
     qrCode: session.qrCode,
@@ -408,9 +586,7 @@ function resolveContactInfo(
   const isGroup = chatId.endsWith("@g.us");
   const isLid = chatId.endsWith("@lid");
 
-  if (isGroup) {
-    return { name: chatName ?? "Group", phone: null };
-  }
+  if (isGroup) return { name: chatName ?? "Group", phone: null };
 
   let resolvedJid: string | null = null;
   if (isLid) {
@@ -448,7 +624,7 @@ function resolveContactInfo(
 export async function getChats(sessionId: string): Promise<ChatInfo[]> {
   const session = activeSessions.get(sessionId) ?? null;
 
-  // Read all persisted chats for this session from DB
+  // Load ALL chats from DB — this includes historical contacts from full sync
   const dbChats = await db
     .select()
     .from(chatsTable)
@@ -456,10 +632,9 @@ export async function getChats(sessionId: string): Promise<ChatInfo[]> {
 
   const resultMap = new Map<string, ChatInfo>();
 
-  // 1. Start from DB chats — these cover ALL historical contacts
+  // 1. Seed from DB (covers ALL ever-seen contacts)
   for (const dbChat of dbChats) {
     if (dbChat.chatId === "status@broadcast" || dbChat.chatId.endsWith("@broadcast")) continue;
-
     const { name, phone } = resolveContactInfo(dbChat.chatId, dbChat.name, session);
     resultMap.set(dbChat.chatId, {
       id: dbChat.chatId,
@@ -467,17 +642,16 @@ export async function getChats(sessionId: string): Promise<ChatInfo[]> {
       phone,
       lastMessage: dbChat.lastMessage,
       lastMessageTime: dbChat.lastMessageTime?.toISOString() ?? null,
-      unreadCount: 0,  // Will be overwritten from in-memory if active
+      unreadCount: 0,
       isGroup: dbChat.isGroup,
       profilePicture: null,
     });
   }
 
-  // 2. Overlay in-memory chats — live unreadCount, newest lastMessage
+  // 2. Overlay in-memory (live unreadCount, fresh contact names, latest message)
   if (session) {
     for (const [chatId, chat] of session.chats) {
       if (chatId === "status@broadcast" || chatId.endsWith("@broadcast")) continue;
-
       const { name, phone } = resolveContactInfo(chatId, chat.name, session);
 
       let lastMessage: string | null = null;
@@ -489,7 +663,6 @@ export async function getChats(sessionId: string): Promise<ChatInfo[]> {
           ? new Date(Number(chat.lastMessage.messageTimestamp) * 1000).toISOString()
           : null;
       } else {
-        // Fall back to DB value if in-memory has no lastMessage yet
         const dbEntry = resultMap.get(chatId);
         if (dbEntry) {
           lastMessage = dbEntry.lastMessage;
@@ -510,9 +683,7 @@ export async function getChats(sessionId: string): Promise<ChatInfo[]> {
     }
   }
 
-  const chats = Array.from(resultMap.values());
-
-  return chats.sort((a, b) => {
+  return Array.from(resultMap.values()).sort((a, b) => {
     if (!a.lastMessageTime && !b.lastMessageTime) return 0;
     if (!a.lastMessageTime) return 1;
     if (!b.lastMessageTime) return -1;
@@ -526,14 +697,12 @@ export async function getMessages(
   limit = 50,
   before?: string
 ): Promise<MessageInfo[]> {
-  // Build conditions
   const conditions: Parameters<typeof and>[0][] = [
     eq(messagesTable.sessionId, sessionId),
     eq(messagesTable.chatId, chatId),
   ];
 
   if (before) {
-    // Find the timestamp of the "before" message to enable cursor pagination
     const [pivot] = await db
       .select({ ts: messagesTable.timestamp })
       .from(messagesTable)
@@ -544,10 +713,7 @@ export async function getMessages(
         )
       )
       .limit(1);
-
-    if (pivot) {
-      conditions.push(lt(messagesTable.timestamp, pivot.ts));
-    }
+    if (pivot) conditions.push(lt(messagesTable.timestamp, pivot.ts));
   }
 
   const rows = await db
@@ -557,7 +723,6 @@ export async function getMessages(
     .orderBy(desc(messagesTable.timestamp))
     .limit(limit);
 
-  // Return in chronological order (oldest first = top of screen)
   return rows.reverse().map((m) => ({
     id: m.messageId,
     body: m.body,
@@ -579,7 +744,12 @@ export async function sendMessage(
   const sent = await session.socket.sendMessage(chatId, { text });
   if (!sent) return null;
 
-  const info: MessageInfo = {
+  if (sent.key.id) {
+    saveMessageToDB(sessionId, chatId, sent);
+    saveChatToDB(sessionId, chatId, undefined, sent, 0);
+  }
+
+  return {
     id: sent.key.id || "",
     body: text,
     fromMe: true,
@@ -587,14 +757,6 @@ export async function sendMessage(
     senderName: null,
     type: "text",
   };
-
-  // Persist the sent message immediately
-  if (sent.key.id) {
-    saveMessageToDB(sessionId, chatId, sent);
-    saveChatToDB(sessionId, chatId, undefined, sent, 0);
-  }
-
-  return info;
 }
 
 export async function getStatuses(
@@ -605,7 +767,6 @@ export async function getStatuses(
   if (!session) return [];
 
   const statusMsgs = session.messages.get("status@broadcast") ?? [];
-
   const filtered =
     fromMe !== undefined
       ? statusMsgs.filter((m) => (m.key.fromMe ?? false) === fromMe)
@@ -646,7 +807,6 @@ export async function getStatuses(
       (latestByParticipant.get(b.participantJid) ?? 0) -
       (latestByParticipant.get(a.participantJid) ?? 0)
   );
-
   return result;
 }
 
@@ -685,7 +845,26 @@ export async function restoreAllSessions(): Promise<void> {
   try {
     const sessions = await db.select().from(sessionsTable);
     for (const session of sessions) {
-      if (session.status === "connected" || session.status === "pending") {
+      // Always try to restore if auth files exist on disk —
+      // a "disconnected" status may just mean the server restarted.
+      const sessionDir = getSessionDir(session.id);
+      const hasAuthFiles =
+        fs.existsSync(sessionDir) &&
+        fs.readdirSync(sessionDir).filter((f) => !f.startsWith(".")).length > 0;
+
+      const shouldRestore =
+        session.status === "connected" ||
+        session.status === "pending" ||
+        (session.status === "disconnected" && hasAuthFiles);
+
+      if (shouldRestore) {
+        // Reset to pending in DB so the UI shows it's trying to connect
+        await db
+          .update(sessionsTable)
+          .set({ status: "pending", updatedAt: new Date() })
+          .where(eq(sessionsTable.id, session.id))
+          .catch(() => {});
+
         await startSession(session.id).catch((err) => {
           logger.error({ err, sessionId: session.id }, "Failed to restore session");
         });
@@ -694,33 +873,4 @@ export async function restoreAllSessions(): Promise<void> {
   } catch (err) {
     logger.error({ err }, "Failed to restore sessions");
   }
-}
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-function extractMessageText(msg: proto.IWebMessageInfo): string {
-  const message = msg.message;
-  if (!message) return "";
-  if (message.conversation) return message.conversation;
-  if (message.extendedTextMessage?.text) return message.extendedTextMessage.text;
-  if (message.imageMessage?.caption) return "[Image] " + message.imageMessage.caption;
-  if (message.imageMessage) return "[Image]";
-  if (message.videoMessage?.caption) return "[Video] " + message.videoMessage.caption;
-  if (message.videoMessage) return "[Video]";
-  if (message.audioMessage) return "[Audio]";
-  if (message.documentMessage) return "[Document] " + (message.documentMessage.fileName || "");
-  if (message.stickerMessage) return "[Sticker]";
-  return "[Message]";
-}
-
-function getMessageType(msg: proto.IWebMessageInfo): MessageInfo["type"] {
-  const message = msg.message;
-  if (!message) return "other";
-  if (message.conversation || message.extendedTextMessage) return "text";
-  if (message.imageMessage) return "image";
-  if (message.videoMessage) return "video";
-  if (message.audioMessage) return "audio";
-  if (message.documentMessage) return "document";
-  if (message.stickerMessage) return "sticker";
-  return "other";
 }
